@@ -12,6 +12,7 @@ const STATIC_PAGES = [
   { url: '/shop', priority: '0.6', changefreq: 'weekly' },
   { url: '/for-arrangorer', priority: '0.6', changefreq: 'monthly' },
   { url: '/sokker-til-arrangorer', priority: '0.6', changefreq: 'monthly' },
+  { url: '/samarbeid', priority: '0.5', changefreq: 'monthly' },
 ];
 
 function generateSitemap(races, articleSlugs) {
