@@ -9,6 +9,59 @@ const supabase = createClient(
   process.env.SUPABASE_SERVICE_ROLE_KEY
 );
 
+// Bildesjekken kan ta litt tid når mange eksterne servere skal svare
+export const config = { maxDuration: 60 };
+
+// Sjekker om ett bilde faktisk laster. Sender Referer som langelop.no,
+// slik at vi også fanger sider som blokkerer at andre viser bildene deres.
+async function checkImage(url) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 10000);
+  try {
+    const res = await fetch(url, {
+      method: 'GET',
+      redirect: 'follow',
+      signal: controller.signal,
+      headers: {
+        Referer: 'https://www.langelop.no/',
+        'User-Agent': 'Mozilla/5.0 (compatible; langelop.no image check)',
+        Accept: 'image/*',
+      },
+    });
+    const type = res.headers.get('content-type') || '';
+    res.body?.cancel?.().catch(() => {});
+    if (!res.ok) return `HTTP ${res.status}`;
+    if (!type.startsWith('image/')) return `Ikke et bilde (${type || 'ukjent type'})`;
+    return null;
+  } catch (err) {
+    return err.name === 'AbortError' ? 'Svarte ikke innen 10 sek' : 'Kunne ikke hentes';
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+// Kommende løp (og løp uten dato) med bilde-URL som ikke laster
+async function findBrokenRaceImages() {
+  const today = new Date().toISOString().slice(0, 10);
+  const { data: races, error } = await supabase
+    .from('races')
+    .select('name, slug, date, image_url')
+    .not('image_url', 'is', null)
+    .neq('image_url', '')
+    .or(`date.gte.${today},date.is.null`);
+  if (error || !races) return [];
+
+  const results = await Promise.all(
+    races.map(async (race) => {
+      // Lokale bilder (/fallback.jpg o.l.) ligger i repoet og sjekkes ikke
+      if (race.image_url.startsWith('/')) return null;
+      const problem = await checkImage(race.image_url);
+      return problem ? { ...race, problem } : null;
+    })
+  );
+  return results.filter(Boolean);
+}
+
 
 export default async function handler(req, res) {
   const isCron = req.headers.authorization === `Bearer ${process.env.CRON_SECRET}`;
@@ -19,6 +72,8 @@ export default async function handler(req, res) {
   const forceSend = isAdmin && req.query.force === '1';
 
   const since = new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString();
+
+  const brokenImagesPromise = findBrokenRaceImages();
 
   const [subscribers, totalSubscribersRes, utstyrReviews, produktReviews, raceSubmissions, raceUpdates, raceComments, articleComments, sockInquiries] =
     await Promise.all([
@@ -41,6 +96,8 @@ export default async function handler(req, res) {
     (raceNames || []).forEach((r) => { raceNameById[r.id] = r.name; });
   }
 
+  const brokenImages = await brokenImagesPromise;
+
   const newCount = subscribers.data?.length || 0;
   const totalCount = totalSubscribersRes.data?.length ?? 0;
   const total =
@@ -51,7 +108,8 @@ export default async function handler(req, res) {
     (raceUpdates.data?.length || 0) +
     (raceComments.data?.length || 0) +
     (articleComments.data?.length || 0) +
-    (sockInquiries.data?.length || 0);
+    (sockInquiries.data?.length || 0) +
+    brokenImages.length;
 
   if (total === 0 && !forceSend) {
     console.log('Ingen nye hendelser siste 24t – hopper over e-post.');
@@ -87,6 +145,14 @@ export default async function handler(req, res) {
         <span>Nyhetsbrev: <b>${totalCount}</b> abonnenter${newCount > 0 ? ` <span style="color:#16a34a;font-weight:bold;">+${newCount} nye</span>` : ''}</span>
       </div>
 
+
+      ${section('⚠️', 'Løpsbilder som ikke laster', brokenImages,
+        (r) => [
+          `<a href="https://www.langelop.no/${encodeURIComponent(r.slug)}" style="color:#111;"><b>${r.name}</b></a>`,
+          r.problem,
+          `<a href="${r.image_url}" style="color:#999;word-break:break-all;">bilde-URL</a>`,
+        ]
+      )}
 
       ${section('', 'Nye nyhetsbrevabonnenter', subscribers.data,
         (r) => [r.email, fmt(r.created_at)]
