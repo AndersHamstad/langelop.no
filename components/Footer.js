@@ -102,6 +102,7 @@ export default function Footer() {
       <div className="mt-12 pt-6 border-t border-white/10 flex flex-col sm:flex-row items-center justify-between gap-3 text-xs text-gray-600">
         <span>© {new Date().getFullYear()} langelop.no</span>
         <div className="flex gap-4">
+          <Link href="/samarbeid" className="hover:text-gray-400 transition">Samarbeid og presse</Link>
           <a href="#" className="hover:text-gray-400 transition">Personvern</a>
           <a href="#" className="hover:text-gray-400 transition">Om oss</a>
         </div>
