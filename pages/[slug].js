@@ -26,13 +26,18 @@ export async function getStaticPaths() {
 }
 
 export async function getStaticProps({ params }) {
-  const { data: race } = await supabase
+  const { data: race, error } = await supabase
     .from('races')
     .select('*')
     .eq('slug', params.slug)
-    .single();
+    .maybeSingle();
 
-  if (!race) return { notFound: true };
+  // Ved feil mot Supabase: kast feilen, så beholder Next forrige versjon av siden
+  // i stedet for å lagre en 404 for et løp som faktisk finnes.
+  if (error) throw new Error(`Kunne ikke hente løp ${params.slug}: ${error.message}`);
+
+  // Sjekk på nytt etter en time, så en 404 ikke blir liggende til neste deploy.
+  if (!race) return { notFound: true, revalidate: 3600 };
 
   const [{ data: comments }, { data: results }, { data: nearbyRaces }] =
     await Promise.all([
