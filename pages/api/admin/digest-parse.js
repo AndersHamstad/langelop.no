@@ -47,6 +47,7 @@ Svar KUN med gyldig JSON, ingen markdown-fences, ingen forklaringstekst. Bruk n�
       "status_note": "en av: '', 'Utsolgt', 'Få plasser igjen', 'Avlyst', 'Utsatt' — kun hvis relevant, ellers utelatt",
       "location": "string eller null",
       "region": "string eller null",
+      "distance": "string eller null — f.eks. '50 km' eller '12x 6,7 km terreng', slik teksten oppgir det",
       "url": "string eller null",
       "summary": "kort norsk oppsummering, f.eks. 'Påmelding åpner 1. september 2026'",
       "source_url": "string eller null"
@@ -170,6 +171,7 @@ export default async function handler(req, res) {
       race_slug: u.matched_slug || null,
       race_name: u.race_name,
       summary: u.summary,
+      match_method: u.matched_slug ? "ai" : null,
       fields: u.fields || {},
       source_url: u.source_url || null,
       raw_snippet: text.slice(0, 2000),
@@ -198,6 +200,7 @@ export default async function handler(req, res) {
         race_slug: selfMatchedSlug,
         race_name: n.race_name,
         summary: n.summary,
+        match_method: n.matched_slug ? "ai" : "name",
         fields: {
           date: n.date || undefined,
           registration_opens_at: n.registration_opens_at || undefined,
@@ -218,6 +221,7 @@ export default async function handler(req, res) {
         date: n.date,
         location: n.location,
         region: n.region,
+        distance: n.distance,
         url: n.url,
       },
       source_url: n.source_url || null,

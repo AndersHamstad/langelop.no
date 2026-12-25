@@ -3,6 +3,21 @@ import Head from "next/head";
 
 const DEV_LOG = [
   {
+    date: "2026-12-25",
+    title: "Oppdateringer-fanen: gruppert godkjenning med fire faner (Klar/Må avklares/På vent/Behandlet)",
+    items: [
+      "Migrering: 'on_hold'-status, match_method-kolonne (sikkerhetsgrad), en generert group_key (grupperer per løp — race_slug når matchet, ellers navn+dato), og previous_value/resolved_at for angre-funksjon",
+      "150 ventende forslag (81 race_update + 69 new_race) ble til ~110 unike løp etter gruppering — duplikater fra både kondis-sync og ChatGPT-digest slås nå sammen til én rad",
+      "Fire faner erstatter den gamle flate listen: Klar (ingen uenighet), Må avklares (ulik verdi foreslått, nytt løp uten sted/fylke/distanse, usikker domene-match, eller ingen matchet løp), På vent (manuelt utsatt), Behandlet (historikk)",
+      "Konflikt (f.eks. to ulike datoer for samme løp — bekreftet reelt på Bislett Indoor Marathon og Jotunheimen Trail Run i produksjonsdata) vises som valgbare verdier; velger du én, blir den andre automatisk avvist, ikke liggende",
+      "Nye løp uten sted/fylke/distanse får inline-felt i raden — Godkjenn er deaktivert til de er fylt ut",
+      "Avkrysning + bulk Godkjenn/Avvis/Vent på tvers av flere løp samtidig",
+      "Angre-knapp i Behandlet-fanen: gjenåpner gruppen og ruller tilbake races-feltene (race_update) eller sletter race_submissions-raden (new_race) fra previous_value-loggen",
+      "La til distance-felt i digest-parse.js sitt new_races-skjema — manglet helt før, så ethvert ChatGPT-generert nytt-løp-forslag havnet i Må avklares uansett hvor komplett teksten var",
+      "Testet klassifiserings- og konflikt-splitt-logikken i isolert Node-skript mot ekte produksjonsrader (henta via Supabase MCP) — alle forventede utfall stemte. Kunne IKKE logge inn i admin-panelet lokalt for å teste i nettleser (mangler ADMIN_PASSWORD i denne sandboksen) — bør testes i forhåndsvisning før den slås sammen til main.",
+    ],
+  },
+  {
     date: "2026-11-26",
     title: "Ny cron: automatisk sammenligning mot Kondis.no sin 2027-ultraløpoversikt",
     items: [
@@ -1989,22 +2004,223 @@ const DIGEST_TYPE_STYLE = {
   new_race: "bg-green-50 text-green-700 border-green-200",
 };
 
+const DIGEST_FIELD_LABELS = {
+  date: "dato", status_note: "status", registration_opens_at: "påmelding åpner",
+  description: "beskrivelse", url: "nettside", location: "sted", region: "fylke",
+  distance: "distanse", image_url: "bilde", name: "navn",
+};
+
+const DIGEST_TABS = [
+  { value: "ready", label: "Klar" },
+  { value: "needs_clarification", label: "Må avklares" },
+  { value: "on_hold", label: "På vent" },
+  { value: "processed", label: "Behandlet" },
+];
+
+const DIGEST_REASON_LABEL = {
+  ulik_verdi_foreslått: "Ulike verdier foreslått",
+  mangler_felt: "Mangler sted/fylke/distanse",
+  usikker_match: "Usikker match — sjekk at løpet stemmer",
+  ingen_matchet_løp: "Ingen matchet løp i databasen",
+};
+
+function DigestGroupRow({ g, adminPw, onDone, selected, onToggleSelect }) {
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const [choices, setChoices] = useState({});
+  const [extra, setExtra] = useState({ location: "", region: "", distance: "" });
+
+  const changedFields = Object.entries(g.fields || {});
+  const unresolvedConflicts = changedFields.filter(([f, info]) => info.conflict && !choices[f]);
+  const missingUnfilled = (g.missing_fields || []).filter((f) => !extra[f]?.trim());
+  const canApprove = unresolvedConflicts.length === 0 && missingUnfilled.length === 0;
+
+  async function act(action) {
+    setBusy(true);
+    setError("");
+    try {
+      const res = await fetch("/api/admin/digest-groups", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "x-admin-password": adminPw },
+        body: JSON.stringify({
+          action,
+          group_key: g.group_key,
+          overrides: choices,
+          extra_fields: g.type === "new_race" ? extra : undefined,
+        }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || "Ukjent feil");
+      onDone();
+    } catch (err) {
+      setError(err.message);
+    }
+    setBusy(false);
+  }
+
+  return (
+    <div className={`bg-white rounded-2xl border p-5 ${g.bucket === "needs_clarification" ? "border-amber-300" : "border-gray-200"}`}>
+      <div className="flex items-start gap-3">
+        {g.bucket !== "processed" && (
+          <input
+            type="checkbox"
+            checked={selected}
+            onChange={onToggleSelect}
+            className="mt-1 shrink-0"
+          />
+        )}
+        <div className="flex-1 min-w-0">
+          <div className="flex items-center gap-2 flex-wrap mb-1.5">
+            <span className={`text-xs font-medium border rounded-full px-2.5 py-1 ${DIGEST_TYPE_STYLE[g.type]}`}>
+              {DIGEST_TYPE_LABEL[g.type]}
+            </span>
+            <span className="font-semibold text-sm text-gray-900">{g.race_name}</span>
+            <span className="text-xs text-gray-400">{g.age}</span>
+          </div>
+
+          {g.reasons.length > 0 && (
+            <div className="flex flex-wrap gap-1.5 mb-2">
+              {g.reasons.map((r) => (
+                <span key={r} className="text-xs bg-amber-50 text-amber-700 border border-amber-200 rounded-full px-2.5 py-1">
+                  ⚠ {DIGEST_REASON_LABEL[r] || r}
+                </span>
+              ))}
+            </div>
+          )}
+
+          {/* Gammel verdi → ny verdi, per felt */}
+          <div className="space-y-1.5 mb-2">
+            {changedFields.map(([field, info]) => {
+              const oldVal = g.current_values?.[field];
+              const label = DIGEST_FIELD_LABELS[field] || field;
+              if (info.conflict) {
+                return (
+                  <div key={field} className="text-sm">
+                    <span className="text-gray-500">{label}: </span>
+                    {oldVal != null && <span className="text-gray-400 line-through mr-1">{String(oldVal)}</span>}
+                    <div className="flex flex-wrap gap-1.5 mt-1">
+                      {info.values.map((v, i) => (
+                        <button
+                          key={i}
+                          onClick={() => setChoices((c) => ({ ...c, [field]: v.value }))}
+                          className={`text-xs rounded-full px-2.5 py-1 border transition ${
+                            choices[field] === v.value
+                              ? "bg-gray-900 text-white border-gray-900"
+                              : "bg-amber-50 text-amber-700 border-amber-200 hover:bg-amber-100"
+                          }`}
+                        >
+                          {String(v.value)}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                );
+              }
+              const newVal = info.values[0].value;
+              return (
+                <p key={field} className="text-sm text-gray-700">
+                  <span className="text-gray-500">{label}: </span>
+                  {oldVal != null && oldVal !== newVal ? (
+                    <>
+                      <span className="text-gray-400 line-through mr-1">{String(oldVal)}</span>
+                      <span className="text-amber-700">→ {String(newVal)}</span>
+                    </>
+                  ) : (
+                    <span>{String(newVal)}</span>
+                  )}
+                </p>
+              );
+            })}
+          </div>
+
+          {g.type === "new_race" && g.missing_fields.length > 0 && g.bucket !== "processed" && (
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 mb-2">
+              {g.missing_fields.map((f) => (
+                <input
+                  key={f}
+                  value={extra[f] || ""}
+                  onChange={(e) => setExtra((x) => ({ ...x, [f]: e.target.value }))}
+                  placeholder={DIGEST_FIELD_LABELS[f] || f}
+                  className="text-sm border border-amber-300 rounded-lg px-2.5 py-1.5 bg-amber-50/40 focus:outline-none focus:ring-2 focus:ring-amber-400"
+                />
+              ))}
+            </div>
+          )}
+
+          <div className="flex items-center gap-2 flex-wrap mb-2">
+            {g.source_urls.map((u, i) => (
+              <a key={i} href={u} target="_blank" rel="noreferrer" className="text-xs text-blue-600 hover:underline">
+                Kilde {g.source_urls.length > 1 ? i + 1 : ""} ↗
+              </a>
+            ))}
+          </div>
+
+          {error && <p className="text-xs text-red-600 mb-2">{error}</p>}
+
+          <div className="flex gap-2 flex-wrap">
+            {g.bucket === "processed" ? (
+              g.can_undo && (
+                <button
+                  onClick={() => act("undo")}
+                  disabled={busy}
+                  className="px-3 py-1.5 bg-white border border-gray-300 text-gray-700 rounded-lg text-sm font-medium hover:bg-gray-50 transition disabled:opacity-50"
+                >
+                  {busy ? "…" : "Angre"}
+                </button>
+              )
+            ) : (
+              <>
+                <button
+                  onClick={() => act("approve")}
+                  disabled={busy || !canApprove}
+                  title={!canApprove ? "Løs konflikt / fyll ut felt først" : ""}
+                  className="px-3 py-1.5 bg-gray-900 text-white rounded-lg text-sm font-medium hover:bg-gray-700 transition disabled:opacity-40"
+                >
+                  {busy ? "…" : "Godkjenn"}
+                </button>
+                <button
+                  onClick={() => act("reject")}
+                  disabled={busy}
+                  className="px-3 py-1.5 text-gray-500 text-sm hover:text-gray-700"
+                >
+                  Avvis
+                </button>
+                {g.bucket !== "on_hold" && (
+                  <button
+                    onClick={() => act("hold")}
+                    disabled={busy}
+                    className="px-3 py-1.5 text-gray-500 text-sm hover:text-gray-700"
+                  >
+                    Vent
+                  </button>
+                )}
+              </>
+            )}
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}
+
 function DigestTab({ adminPw }) {
   const [text, setText] = useState("");
   const [parsing, setParsing] = useState(false);
   const [parseResult, setParseResult] = useState(null);
-  const [suggestions, setSuggestions] = useState([]);
+  const [data, setData] = useState(null);
   const [loading, setLoading] = useState(true);
-  const [busyId, setBusyId] = useState(null);
+  const [tab, setTab] = useState("ready");
+  const [selected, setSelected] = useState(new Set());
+  const [bulkBusy, setBulkBusy] = useState(false);
 
-  function loadSuggestions() {
-    return fetch("/api/admin/digest-suggestions?status=pending", { headers: { "x-admin-password": adminPw } })
+  function loadGroups() {
+    return fetch("/api/admin/digest-groups", { headers: { "x-admin-password": adminPw } })
       .then((r) => r.json())
-      .then((data) => setSuggestions(Array.isArray(data) ? data : []));
+      .then((d) => setData(d));
   }
 
   useEffect(() => {
-    loadSuggestions().then(() => setLoading(false));
+    loadGroups().then(() => setLoading(false));
   }, [adminPw]);
 
   async function parseText() {
@@ -2016,13 +2232,13 @@ function DigestTab({ adminPw }) {
         headers: { "Content-Type": "application/json", "x-admin-password": adminPw },
         body: JSON.stringify({ text }),
       });
-      const data = await res.json();
+      const result = await res.json();
       if (!res.ok) {
-        setParseResult({ ok: false, message: data.error });
+        setParseResult({ ok: false, message: result.error });
       } else {
-        setParseResult({ ok: true, message: `${data.count} forslag funnet` });
+        setParseResult({ ok: true, message: `${result.count} forslag funnet` });
         setText("");
-        await loadSuggestions();
+        await loadGroups();
       }
     } catch (err) {
       setParseResult({ ok: false, message: err.message });
@@ -2030,21 +2246,31 @@ function DigestTab({ adminPw }) {
     setParsing(false);
   }
 
-  async function act(id, action) {
-    setBusyId(id);
-    const res = await fetch("/api/admin/digest-suggestions", {
-      method: "PATCH",
-      headers: { "Content-Type": "application/json", "x-admin-password": adminPw },
-      body: JSON.stringify({ id, action }),
+  function toggleSelect(key) {
+    setSelected((s) => {
+      const next = new Set(s);
+      if (next.has(key)) next.delete(key);
+      else next.add(key);
+      return next;
     });
-    const data = await res.json();
-    if (!res.ok) {
-      alert("Feil: " + data.error);
-    } else {
-      setSuggestions((s) => s.filter((x) => x.id !== id));
-    }
-    setBusyId(null);
   }
+
+  async function bulkAct(action) {
+    setBulkBusy(true);
+    for (const key of selected) {
+      await fetch("/api/admin/digest-groups", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "x-admin-password": adminPw },
+        body: JSON.stringify({ action, group_key: key }),
+      }).catch(() => {});
+    }
+    setSelected(new Set());
+    setBulkBusy(false);
+    await loadGroups();
+  }
+
+  const groups = (data?.groups || []).filter((g) => g.bucket === tab);
+  const counts = data?.counts || { ready: 0, needs_clarification: 0, on_hold: 0, processed: 0 };
 
   return (
     <div className="max-w-3xl space-y-8">
@@ -2076,127 +2302,52 @@ function DigestTab({ adminPw }) {
       </div>
 
       <div>
-        <h2 className="text-xl font-bold text-gray-900 mb-4">Ventende forslag</h2>
+        <div className="flex gap-1.5 mb-4 flex-wrap">
+          {DIGEST_TABS.map((t) => (
+            <button
+              key={t.value}
+              onClick={() => { setTab(t.value); setSelected(new Set()); }}
+              className={`px-3 py-1.5 rounded-lg text-sm font-medium border transition ${
+                tab === t.value ? "bg-gray-900 text-white border-gray-900" : "bg-white text-gray-600 border-gray-200 hover:bg-gray-50"
+              }`}
+            >
+              {t.label} {counts[t.value] > 0 && <span className="opacity-70">({counts[t.value]})</span>}
+            </button>
+          ))}
+        </div>
+
+        {selected.size > 0 && (
+          <div className="flex items-center gap-2 mb-3 bg-gray-50 border border-gray-200 rounded-xl px-4 py-2.5 flex-wrap">
+            <span className="text-sm text-gray-600">{selected.size} valgt</span>
+            {tab === "ready" && (
+              <button onClick={() => bulkAct("approve")} disabled={bulkBusy} className="px-3 py-1 bg-gray-900 text-white rounded-lg text-xs font-medium disabled:opacity-50">
+                Godkjenn alle
+              </button>
+            )}
+            <button onClick={() => bulkAct("reject")} disabled={bulkBusy} className="px-3 py-1 bg-white border border-gray-300 rounded-lg text-xs font-medium disabled:opacity-50">
+              Avvis alle
+            </button>
+            {tab !== "on_hold" && (
+              <button onClick={() => bulkAct("hold")} disabled={bulkBusy} className="px-3 py-1 bg-white border border-gray-300 rounded-lg text-xs font-medium disabled:opacity-50">
+                Vent alle
+              </button>
+            )}
+          </div>
+        )}
+
         {loading && <p className="text-sm text-gray-400">Laster…</p>}
-        {!loading && suggestions.length === 0 && <p className="text-sm text-gray-400">Ingen ventende forslag.</p>}
+        {!loading && groups.length === 0 && <p className="text-sm text-gray-400">Ingen løp i denne fanen.</p>}
         <div className="space-y-3">
-          {suggestions.map((s) => {
-            const needsMatch = (s.type === "result" || s.type === "race_update") && !s.race_slug;
-            return (
-              <div key={s.id} className="bg-white rounded-2xl border border-gray-200 p-5">
-                <div className="flex items-center gap-2 flex-wrap mb-2">
-                  <span className={`text-xs font-medium border rounded-full px-2.5 py-1 ${DIGEST_TYPE_STYLE[s.type]}`}>
-                    {DIGEST_TYPE_LABEL[s.type] || s.type}
-                  </span>
-                  <span className="font-semibold text-sm text-gray-900">{s.race_name}</span>
-                  {s.race_slug ? (
-                    <span className="text-xs text-gray-400">matchet: {s.race_slug}</span>
-                  ) : (
-                    <span className="text-xs text-amber-600">ingen match i databasen</span>
-                  )}
-                </div>
-                <p className="text-sm text-gray-600 mb-2">{s.summary}</p>
-
-                {/* Vis nøyaktig hva som blir endret, slik at det kan verifiseres før godkjenning */}
-                {s.type === "race_update" && s.fields && (
-                  <div className="flex flex-wrap gap-1.5 mb-2">
-                    {s.fields.date && (
-                      <span className="text-xs bg-blue-50 text-blue-700 border border-blue-200 rounded-full px-2.5 py-1">
-                        dato → {s.fields.date}
-                      </span>
-                    )}
-                    {s.fields.status_note && (
-                      <span className="text-xs bg-yellow-50 text-yellow-700 border border-yellow-200 rounded-full px-2.5 py-1">
-                        status → {s.fields.status_note}
-                      </span>
-                    )}
-                    {s.fields.registration_opens_at && (
-                      <span className="text-xs bg-amber-50 text-amber-700 border border-amber-200 rounded-full px-2.5 py-1">
-                        påmelding åpner → {s.fields.registration_opens_at}
-                      </span>
-                    )}
-                    {s.fields.description && (
-                      <span className="text-xs bg-gray-50 text-gray-600 border border-gray-200 rounded-full px-2.5 py-1">
-                        + tillegg i beskrivelse
-                      </span>
-                    )}
-                    {!s.fields.date && !s.fields.status_note && !s.fields.registration_opens_at && !s.fields.description && (
-                      <span className="text-xs text-amber-600">Ingen felt å endre funnet — trygt å avvise</span>
-                    )}
-                  </div>
-                )}
-                {s.type === "race_update" && !s.fields && (
-                  <p className="text-xs text-amber-600 mb-2">
-                    Mangler feltdata helt (fields er tomt) — trygt å avvise. Kan skje på forslag generert før en tidligere fiks.
-                  </p>
-                )}
-                {s.type === "result" && s.fields?.winners && (
-                  <div className="flex flex-wrap gap-1.5 mb-2">
-                    {s.fields.winners.map((w, i) => (
-                      <span key={i} className="text-xs bg-blue-50 text-blue-700 border border-blue-200 rounded-full px-2.5 py-1">
-                        {w.name} · {w.time}{w.position ? ` · plass ${w.position}` : " · plass ukjent"}
-                      </span>
-                    ))}
-                  </div>
-                )}
-                {s.type === "new_race" && (
-                  <div className="mb-2">
-                    <div className="flex flex-wrap gap-1.5 mb-1.5">
-                      {s.fields?.date && (
-                        <span className="text-xs bg-blue-50 text-blue-700 border border-blue-200 rounded-full px-2.5 py-1">
-                          dato: {s.fields.date}
-                        </span>
-                      )}
-                      {s.fields?.location && (
-                        <span className="text-xs bg-gray-50 text-gray-600 border border-gray-200 rounded-full px-2.5 py-1">
-                          sted: {s.fields.location}
-                        </span>
-                      )}
-                      {s.fields?.region && (
-                        <span className="text-xs bg-gray-50 text-gray-600 border border-gray-200 rounded-full px-2.5 py-1">
-                          region: {s.fields.region}
-                        </span>
-                      )}
-                      {s.fields?.url && (
-                        <span className="text-xs bg-gray-50 text-gray-600 border border-gray-200 rounded-full px-2.5 py-1">
-                          url: {s.fields.url}
-                        </span>
-                      )}
-                    </div>
-                    <p className="text-xs text-gray-400">
-                      Godkjenning skriver dette til race_submissions-køen (samme som kontaktskjemaet) — påvirker ikke selve nettsiden direkte.
-                    </p>
-                  </div>
-                )}
-
-                {s.source_url && (
-                  <a href={s.source_url} target="_blank" rel="noreferrer" className="text-xs text-blue-600 hover:underline">
-                    Kilde ↗
-                  </a>
-                )}
-                <div className="flex gap-2 mt-3 items-center">
-                  <button
-                    onClick={() => act(s.id, "approve")}
-                    disabled={busyId === s.id || needsMatch}
-                    title={needsMatch ? "Ingen matchet løp — kan ikke godkjennes automatisk" : ""}
-                    className="px-3 py-1.5 bg-gray-900 text-white rounded-lg text-sm font-medium hover:bg-gray-700 transition disabled:opacity-40"
-                  >
-                    Godkjenn
-                  </button>
-                  <button
-                    onClick={() => act(s.id, "reject")}
-                    disabled={busyId === s.id}
-                    className="px-3 py-1.5 text-gray-500 text-sm hover:text-gray-700"
-                  >
-                    Avvis
-                  </button>
-                  {needsMatch && (
-                    <span className="text-xs text-gray-400">Match manuelt i Supabase, eller avvis</span>
-                  )}
-                </div>
-              </div>
-            );
-          })}
+          {groups.map((g) => (
+            <DigestGroupRow
+              key={g.group_key}
+              g={g}
+              adminPw={adminPw}
+              onDone={loadGroups}
+              selected={selected.has(g.group_key)}
+              onToggleSelect={() => toggleSelect(g.group_key)}
+            />
+          ))}
         </div>
       </div>
     </div>

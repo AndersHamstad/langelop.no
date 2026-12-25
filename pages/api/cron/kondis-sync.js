@@ -229,6 +229,7 @@ export default async function handler(req, res) {
             race_slug: m.slug,
             race_name: cleanName(m.name),
             summary: `Kondis.no sin 2027-oversikt oppgir bekreftet dato ${k.date} (${k.dateRaw}) for dette løpet — avviker fra datoen i databasen. (match: ${how})`,
+            match_method: how,
             fields: { date: k.date },
             source_url: SOURCE_URL,
             raw_snippet: `Kondis-rad: ${k.dateRaw} | ${k.name} | ${k.distance} | ${k.website || ""}`.slice(0, 2000),
@@ -245,7 +246,7 @@ export default async function handler(req, res) {
           summary: `Funnet i Kondis.no sin 2027-oversikt over norske ultraløp, men ikke i databasen. ${
             k.date ? `Dato: ${k.date}` : "Ingen bekreftet dato oppgitt."
           }`,
-          fields: { date: k.date, url: k.website },
+          fields: { date: k.date, url: k.website, distance: k.distance || null },
           source_url: SOURCE_URL,
           raw_snippet: `Kondis-rad: ${k.dateRaw} | ${k.name} | ${k.distance} | ${k.website || ""}`.slice(0, 2000),
         });
